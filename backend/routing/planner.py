@@ -6,8 +6,8 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 
-from .geo import LonLat, build_track, checkpoints, corridor_grid, haversine_mi, side_point
-from .providers import ProviderError, RouteLine, floor_hour, nearest_hour
+from .geo import LonLat, Sample, build_track, checkpoints, corridor_grid, haversine_mi, side_point
+from .providers import Place, ProviderError, RouteLine, floor_hour, nearest_hour
 from .risk import Risk, assess, risk_score
 
 HEATMAP_HOURS = 48
@@ -16,6 +16,10 @@ MAX_ROUTES = 3
 # first close to the fastest route, then further away if those are copies.
 SIDE_FRACTIONS = (0.12, -0.12, 0.25, -0.25)
 MAX_DETOUR = 1.8  # an alternative may take at most 1.8× the fastest time
+# Forecast places per trip: checkpoints + heatmap stay under the free
+# forecast service's 600 places a minute.
+MAX_WEATHER_CELLS = 300
+MAX_HEATMAP_POINTS = 250
 
 
 @dataclass(frozen=True)
@@ -47,8 +51,57 @@ class Summary:
         )
 
 
+@dataclass
+class PreparedTrip:
+    """A trip with its routes and checkpoints, waiting for the forecast.
+
+    The page fetches the forecast itself (see README, "Weather"), so a trip
+    is planned in two steps: prepare_trip() finds the routes and says which
+    places and hours need weather; assess_trip() turns that weather into
+    risk levels and the recommendation.
+    """
+
+    request: TripRequest
+    origin: Place
+    destination: Place
+    lines: list[RouteLine]
+    samples: list[list[Sample]]  # checkpoints, one list per route
+    start: datetime  # the departure hour (UTC)
+    trip_end: datetime  # the last hour any route needs
+    weather_points: list[LonLat]  # the places that need a forecast
+    sample_cell: list[int]  # for each checkpoint (all routes in order), its weather point
+    grid: list[LonLat]  # heatmap points
+    spacing_mi: float
+
+    def weather_needed(self) -> dict:
+        """What the page must fetch from the forecast service."""
+        return {
+            "checkpoints": {
+                "points": [list(p) for p in self.weather_points],
+                "start": self.start.isoformat(),
+                "end": self.trip_end.isoformat(),
+            },
+            "heatmap": {
+                "points": [list(p) for p in self.grid],
+                "start": self.start.isoformat(),
+                "end": (self.start + timedelta(hours=HEATMAP_HOURS)).isoformat(),
+            },
+        }
+
+
 def plan_trip(request: TripRequest, router, weather) -> dict:
-    """Plans the trip and returns everything the page needs, as plain data."""
+    """The whole plan in one call, with any forecast source that has an
+    hourly(points, start, end) method (the tests use a fake one)."""
+    trip = prepare_trip(request, router)
+    needed = trip.weather_needed()
+    route_weather = weather.hourly(trip.weather_points, trip.start, trip.trip_end)
+    grid_weather = weather.hourly(trip.grid, trip.start, datetime.fromisoformat(needed["heatmap"]["end"]))
+    return assess_trip(trip, route_weather, grid_weather)
+
+
+def prepare_trip(request: TripRequest, router) -> PreparedTrip:
+    """Finds the routes, the checkpoints and their arrival times, and the
+    heatmap grid."""
     origin = router.geocode(request.origin)
     destination = router.geocode(request.destination)
     lines = candidate_routes(router, origin.point, destination.point)
@@ -56,25 +109,55 @@ def plan_trip(request: TripRequest, router, weather) -> dict:
     samples = [checkpoints(track, request.every_mi) for track in tracks]
 
     start = floor_hour(request.departure)
-    trip_end = nearest_hour(request.departure + timedelta(seconds=max(t.seconds[-1] for t in tracks))) + timedelta(
-        hours=1
-    )
-    route_points = [s.point for route in samples for s in route]
+    longest = max(t.seconds[-1] for t in tracks)
+    trip_end = nearest_hour(request.departure + timedelta(seconds=longest)) + timedelta(hours=1)
+    weather_points, sample_cell = weather_cells([s.point for route in samples for s in route])
     grid, spacing = heatmap_grid([line.coords for line in lines])
+    return PreparedTrip(
+        request, origin, destination, lines, samples, start, trip_end, weather_points, sample_cell, grid, spacing
+    )
 
-    # The two forecasts don't depend on each other: ask for both at once.
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        route_job = pool.submit(weather.hourly, route_points, start, trip_end)
-        heat_job = pool.submit(weather.hourly, grid, start, start + timedelta(hours=HEATMAP_HOURS))
-        route_weather, grid_weather = route_job.result(), heat_job.result()
 
+def weather_cells(points: list[LonLat], limit: int = MAX_WEATHER_CELLS) -> tuple[list[LonLat], list[int]]:
+    """Groups checkpoints that are close together, so each forecast place is
+    asked for once.
+
+    Checkpoints are snapped to a grid of 0.1° (about 7 miles), which is
+    about the forecast's own detail. Checkpoints of different routes on the
+    same road share a place. On very long trips the grid grows until there
+    are at most `limit` places, to stay within the free forecast service's
+    limit of 600 places a minute. Gives back the places and, for each
+    checkpoint, the index of its place.
+    """
+    size = 0.1
+    while True:
+        cells: dict[tuple[int, int], int] = {}
+        index = []
+        for lon, lat in points:
+            key = (round(lon / size), round(lat / size))
+            index.append(cells.setdefault(key, len(cells)))
+        if len(cells) <= limit:
+            break
+        size *= 1.5
+    places = [(round(x * size, 4), round(y * size, 4)) for x, y in cells]
+    return places, index
+
+
+def assess_trip(trip: PreparedTrip, route_weather: list[dict], grid_weather: list[dict]) -> dict:
+    """Turns the forecast into risk levels, summaries, the recommended route
+    and the heatmap, and returns everything the page needs, as plain data.
+
+    `route_weather` has one {hour: Weather} per weather point, and
+    `grid_weather` one per heatmap point.
+    """
+    request = trip.request
     routes = []
     position = 0
-    for index, (line, route_samples) in enumerate(zip(lines, samples)):
+    for index, (line, route_samples) in enumerate(zip(trip.lines, trip.samples)):
         points = []
         for sample in route_samples:
             eta = request.departure + timedelta(seconds=sample.seconds)
-            forecast = route_weather[position].get(nearest_hour(eta))
+            forecast = route_weather[trip.sample_cell[position]].get(nearest_hour(eta))
             position += 1
             points.append(_checkpoint(sample, eta, forecast, request.load_lb))
         summary = summarize(points)
@@ -102,15 +185,15 @@ def plan_trip(request: TripRequest, router, weather) -> dict:
         del route["_key"]
 
     return {
-        "origin": {"label": origin.label, "point": origin.point},
-        "destination": {"label": destination.label, "point": destination.point},
+        "origin": {"label": trip.origin.label, "point": trip.origin.point},
+        "destination": {"label": trip.destination.label, "point": trip.destination.point},
         "departure": request.departure.isoformat(),
         "load_lb": request.load_lb,
         "every_mi": request.every_mi,
         "recommended": best["id"],
         "why": why,
         "routes": routes,
-        "heatmap": heatmap(grid, spacing, grid_weather, start, request.load_lb),
+        "heatmap": heatmap(trip.grid, trip.spacing_mi, grid_weather, trip.start, request.load_lb),
     }
 
 
@@ -221,14 +304,14 @@ def explain(best: dict, routes: list[dict]) -> str:
 
 
 def heatmap_grid(lines: list[list[LonLat]]) -> tuple[list[LonLat], float]:
-    """Heatmap points around the routes, and their spacing in miles: about
-    150–400 points whatever the trip length, so the forecast request and
+    """Heatmap points around the routes, and their spacing in miles: at most
+    MAX_HEATMAP_POINTS whatever the trip length, so the forecast request and
     the map stay fast."""
     length = max(sum(haversine_mi(a, b) for a, b in zip(line, line[1:])) for line in lines)
     width = min(60.0, max(10.0, length * 0.08))
     spacing = min(60.0, max(4.0, length / 30))
     grid = corridor_grid(lines, spacing, width)
-    while len(grid) > 400:
+    while len(grid) > MAX_HEATMAP_POINTS:
         spacing *= 1.3
         grid = corridor_grid(lines, spacing, width)
     return grid, spacing

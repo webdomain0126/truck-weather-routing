@@ -43,8 +43,23 @@ accurate than spreading the total trip time evenly over the distance.
 ### Weather
 
 [Open-Meteo](https://open-meteo.com) (free, no key) gives hourly `wind_speed_10m` (mph), `rain`
-(in/hr) and `snowfall` (in/hr). Each checkpoint uses the hour **nearest to its ETA**. All
-checkpoints of all routes are fetched in a few batched requests, in parallel with the heatmap.
+(in/hr) and `snowfall` (in/hr). Each checkpoint uses the hour **nearest to its ETA**.
+
+**The page fetches the forecast, the server does the logic.** Open-Meteo's free limit counts
+requests per internet address, and free hosting (Render) shares one outgoing address between
+many apps, whose requests use up the same daily limit. During testing, the hosted app hit that
+limit while the same request from a home connection worked. So a trip is planned in three steps:
+
+1. `POST /api/trips`: the server finds the routes, the checkpoints and their arrival times, and
+   answers with the places and hours that need a forecast.
+2. The page fetches that forecast from Open-Meteo, so every viewer uses their own limit.
+3. `POST /api/trips/<id>/assess`: the page sends the forecast back; the server checks it, applies
+   the risk rules, and returns the routes, the recommendation and the heatmap.
+
+To keep requests small, checkpoints close together share one forecast place (snapped to 0.1°,
+about 7 miles, which is about the forecast's own detail; routes on the same road share places).
+A trip needs at most 300 checkpoint places plus 250 heatmap places, under Open-Meteo's 600 places
+a minute. Chicago → Denver with a checkpoint every 25 miles needs about 350.
 
 ### Risk rules
 
@@ -126,10 +141,11 @@ cd backend
 python manage.py test
 ```
 
-36 tests cover the risk tables and every boundary, the load rules, distances and arrival times,
+45 tests cover the risk tables and every boundary, the load rules, distances and arrival times,
 checkpoint spacing, the recommendation order, the explanation, duplicate and detour filtering,
-and input validation. The planner is tested with fake routing and weather services, so the tests
-need no internet and no API key. GitHub Actions runs them, plus a lint and build of the frontend,
+input validation, reading and checking the forecast the page sends, and both API steps end to
+end. The planner is tested with fake routing and weather services, so the tests need no internet
+and no API key. GitHub Actions runs them, plus a lint and build of the frontend,
 on every push.
 
 ## Deploying (Render, free)
@@ -150,15 +166,18 @@ backend/
   routing/
     risk.py          the brief's risk and load rules
     geo.py           distances, arrival times along a route, checkpoints, corridor grid
-    providers.py     openrouteservice (places, truck routes) and Open-Meteo (forecast)
-    planner.py       routes → checkpoints → weather → risk → recommendation, heatmap
-    views.py         JSON API: POST /api/plan, GET /api/health
+    providers.py     openrouteservice (places, truck routes)
+    weather.py       reading and checking the forecast the page sends
+    planner.py       routes → checkpoints → (forecast) → risk → recommendation, heatmap
+    views.py         JSON API: POST /api/trips, POST /api/trips/<id>/assess, GET /api/health
     tests/
 frontend/
   src/
     App.tsx          page layout and state
     components/      TripForm, RouteCards, CheckpointTable, MapView, ForecastSlider
-    api.ts, types.ts, risk.ts
+    api.ts           the three planning steps
+    weather.ts       fetching the forecast from Open-Meteo
+    types.ts, risk.ts
 ```
 
 ## Choices and limits
@@ -170,5 +189,6 @@ frontend/
   also be passed to the routing API, but the gross weight of the truck isn't known.
 - Departures can be up to **10 days ahead**, while forecasts are useful. A checkpoint beyond the
   forecast range would be shown as "No forecast".
-- The same trip asked again within 10 minutes is answered from memory, to stay fast and within
-  the free APIs' limits.
+- The same trip asked again within an hour reuses its routes, to stay fast and within the
+  routing service's daily limit. Trips wait between the two API steps in a small file cache, so
+  every server process sees them.

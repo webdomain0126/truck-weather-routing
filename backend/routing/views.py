@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import uuid
 from datetime import datetime, timedelta, timezone
 
 from django.conf import settings
@@ -10,13 +11,14 @@ from django.http import HttpRequest, JsonResponse
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_GET, require_POST
 
-from .planner import TripRequest, plan_trip
-from .providers import OpenMeteo, OpenRouteService, ProviderError
+from .planner import TripRequest, assess_trip, prepare_trip
+from .providers import OpenRouteService, ProviderError
+from .weather import BadWeather, parse_places
 
 INTERVALS = (10, 25, 50)
 MAX_LOAD_LB = 80_000  # the usual US legal limit for a loaded truck
 MAX_DAYS_AHEAD = 10  # forecasts get unreliable (and run out at 16 days)
-CACHE_SECONDS = 10 * 60
+CACHE_SECONDS = 60 * 60
 
 
 class BadInput(ValueError):
@@ -30,23 +32,50 @@ def health(request: HttpRequest) -> JsonResponse:
 
 @csrf_exempt  # a public JSON API with no logins or cookies to protect
 @require_POST
-def plan(request: HttpRequest) -> JsonResponse:
+def create_trip(request: HttpRequest) -> JsonResponse:
+    """Step 1: finds the routes and checkpoints, and says which places and
+    hours need a forecast. The page fetches that forecast, then calls
+    assess_trip."""
     try:
-        trip = parse_trip(request.body)
+        trip_request = parse_trip(request.body)
     except BadInput as e:
         return JsonResponse({"error": str(e)}, status=400)
 
-    # The same trip asked again within 10 minutes is answered from memory:
-    # quicker, and kinder to the free APIs' limits.
-    key = "plan:" + hashlib.sha256(repr(trip).encode()).hexdigest()
-    if (cached := cache.get(key)) is not None:
-        return JsonResponse(cached)
+    # The same trip asked again within the hour reuses its routes: quicker,
+    # and kinder to the routing service's daily limit.
+    request_key = "routes:" + hashlib.sha256(repr(trip_request).encode()).hexdigest()
+    trip_id = cache.get(request_key)
+    if trip_id is None or cache.get(_trip_key(trip_id)) is None:
+        try:
+            trip = prepare_trip(trip_request, OpenRouteService(settings.ORS_API_KEY))
+        except ProviderError as e:
+            return JsonResponse({"error": str(e)}, status=502)
+        trip_id = uuid.uuid4().hex
+        cache.set(_trip_key(trip_id), trip, CACHE_SECONDS)
+        cache.set(request_key, trip_id, CACHE_SECONDS)
+    trip = cache.get(_trip_key(trip_id))
+    return JsonResponse({"trip_id": trip_id, "weather": trip.weather_needed()})
+
+
+@csrf_exempt
+@require_POST
+def assess(request: HttpRequest, trip_id: str) -> JsonResponse:
+    """Step 2: the page sends the forecast; the server applies the risk
+    rules and returns the routes, the recommendation and the heatmap."""
+    trip = cache.get(_trip_key(trip_id))
+    if trip is None:
+        return JsonResponse({"error": "This trip has expired. Please plan it again."}, status=410)
     try:
-        result = plan_trip(trip, OpenRouteService(settings.ORS_API_KEY), OpenMeteo())
-    except ProviderError as e:
-        return JsonResponse({"error": str(e)}, status=502)
-    cache.set(key, result, CACHE_SECONDS)
-    return JsonResponse(result)
+        data = json.loads(request.body or b"{}")
+        route_weather = parse_places(data.get("checkpoints"), len(trip.weather_points))
+        grid_weather = parse_places(data.get("heatmap"), len(trip.grid))
+    except (json.JSONDecodeError, AttributeError, BadWeather) as e:
+        return JsonResponse({"error": f"The forecast data is incomplete ({e}). Please try again."}, status=400)
+    return JsonResponse(assess_trip(trip, route_weather, grid_weather))
+
+
+def _trip_key(trip_id: str) -> str:
+    return f"trip:{trip_id}"
 
 
 def parse_trip(body: bytes, now: datetime | None = None) -> TripRequest:

@@ -1,18 +1,16 @@
-"""The outside services: OpenRouteService for places and truck routes,
-Open-Meteo for the weather forecast.
+"""The routing service: openrouteservice, for places and truck routes.
 
-Each one is a small class, so the trip planner can be tested with fake
-versions that need no internet.
+It is a small class, so the trip planner can be tested with a fake version
+that needs no internet. (The weather forecast is fetched by the page
+itself: see weather.py.)
 """
 
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 
 import requests
 
 from .geo import KM_PER_MI, LonLat
-from .risk import Weather
 
 TIMEOUT = 20  # seconds for one request
 
@@ -107,57 +105,6 @@ class OpenRouteService:
         return response.json()
 
 
-class OpenMeteo:
-    """Hourly forecasts from open-meteo.com (free, no key)."""
-
-    URL = "https://api.open-meteo.com/v1/forecast"
-    BATCH = 100  # places per request
-
-    def __init__(self, session: requests.Session | None = None):
-        self.http = session or requests.Session()
-
-    def hourly(self, points: list[LonLat], start: datetime, end: datetime) -> list[dict[datetime, Weather]]:
-        """For each point, the weather of every hour from `start` to `end`
-        (UTC, whole hours)."""
-        batches = [points[i : i + self.BATCH] for i in range(0, len(points), self.BATCH)]
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            results = list(pool.map(lambda batch: self._fetch(batch, start, end), batches))
-        return [hours for batch in results for hours in batch]
-
-    def _fetch(self, points: list[LonLat], start: datetime, end: datetime) -> list[dict[datetime, Weather]]:
-        params = {
-            "latitude": ",".join(f"{p[1]:.4f}" for p in points),
-            "longitude": ",".join(f"{p[0]:.4f}" for p in points),
-            "hourly": "wind_speed_10m,rain,snowfall",
-            "wind_speed_unit": "mph",
-            "precipitation_unit": "inch",  # rain and snowfall in inches
-            "timezone": "GMT",
-            "start_hour": start.strftime("%Y-%m-%dT%H:00"),
-            "end_hour": end.strftime("%Y-%m-%dT%H:00"),
-        }
-        try:
-            response = self.http.get(self.URL, params=params, timeout=TIMEOUT)
-        except requests.RequestException as e:
-            raise ProviderError("Couldn't reach the weather service. Please try again.") from e
-        if not response.ok:
-            raise ProviderError(f"The weather service failed: {_error_message(response)}")
-        data = response.json()
-        places = data if isinstance(data, list) else [data]  # one place → one object
-        return [_hours(place["hourly"]) for place in places]
-
-
-def _hours(hourly: dict) -> dict[datetime, Weather]:
-    hours = {}
-    for i, time in enumerate(hourly["time"]):
-        moment = datetime.fromisoformat(time).replace(tzinfo=timezone.utc)
-        hours[moment] = Weather(
-            wind_mph=hourly["wind_speed_10m"][i] or 0.0,
-            rain_in_hr=hourly["rain"][i] or 0.0,
-            snow_in_hr=hourly["snowfall"][i] or 0.0,
-        )
-    return hours
-
-
 def floor_hour(moment: datetime) -> datetime:
     return moment.replace(minute=0, second=0, microsecond=0)
 
@@ -184,8 +131,6 @@ def _error_message(response: requests.Response) -> str:
         data = response.json()
     except ValueError:
         return f"error {response.status_code}"
-    if isinstance(data.get("reason"), str):  # Open-Meteo: {"error": true, "reason": "..."}
-        return data["reason"]
     error = data.get("error")
     if isinstance(error, dict):
         return str(error.get("message") or error)

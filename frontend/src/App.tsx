@@ -14,6 +14,7 @@ export default function App() {
   const [hour, setHour] = useState(0)
   const [showHeat, setShowHeat] = useState(true)
   const [loading, setLoading] = useState(false)
+  const [step, setStep] = useState('')
   const [error, setError] = useState('')
   const [focus, setFocus] = useState<{ index: number; nonce: number } | null>(null)
 
@@ -21,7 +22,7 @@ export default function App() {
     setLoading(true)
     setError('')
     try {
-      const result = await planTrip(input)
+      const result = await planTrip(input, setStep)
       setPlan(result)
       setSelected(result.recommended)
       setHour(0)
@@ -48,7 +49,7 @@ export default function App() {
           <p>The safest route for your load, using the forecast at the time you'll actually be there.</p>
         </header>
         <TripForm loading={loading} onSubmit={submit} />
-        {loading && <p className="status">Finding truck routes and checking the forecast along each one…</p>}
+        {loading && <p className="status">{step}</p>}
         {error && (
           <p className="error" role="alert">
             {error}

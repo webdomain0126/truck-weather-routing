@@ -2,6 +2,7 @@
 manage.py when running on your own computer)."""
 
 import os
+import tempfile
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -32,7 +33,17 @@ MIDDLEWARE = [
 ROOT_URLCONF = "config.urls"
 WSGI_APPLICATION = "config.wsgi.application"
 DATABASES = {}  # the app stores nothing
-CACHES = {"default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache"}}
+# Trips wait here between the two API steps. A file cache, so every server
+# process sees the same trips.
+CACHES = {
+    "default": {
+        "BACKEND": "django.core.cache.backends.filebased.FileBasedCache",
+        "LOCATION": os.environ.get("CACHE_DIR", str(Path(tempfile.gettempdir()) / "truck-routing-cache")),
+        "OPTIONS": {"MAX_ENTRIES": 500},
+    }
+}
+# The forecast the page sends back can be about 1 MB for a long trip.
+DATA_UPLOAD_MAX_MEMORY_SIZE = 5 * 1024 * 1024
 
 USE_TZ = True
 TIME_ZONE = "UTC"

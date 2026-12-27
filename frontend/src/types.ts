@@ -52,3 +52,14 @@ export interface TripInput {
   load_lb: number
   every_mi: number
 }
+
+export interface WeatherRequest {
+  points: LonLat[]
+  start: string // first hour, ISO (UTC)
+  end: string // last hour, ISO (UTC)
+}
+
+export interface WeatherNeeded {
+  checkpoints: WeatherRequest
+  heatmap: WeatherRequest
+}
