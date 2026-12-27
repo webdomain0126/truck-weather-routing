@@ -4,7 +4,7 @@ A React + Django web app that helps a truck driver choose the safest route, usin
 forecast **at the time the truck will actually be at each point**, the **load weight**, and the
 **travel time**.
 
-**Live app:** _add your Render link here_ · **Walkthrough:** _add your Loom link here_
+**Live app:** https://truck-weather-routing-wi6l.onrender.com · **Walkthrough:** https://www.loom.com/share/0db8f2d51b78402c96287cdf34510174
 
 ## What it does
 
