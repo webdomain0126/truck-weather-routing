@@ -1,0 +1,12 @@
+# Render blueprint: one free web service built from the Dockerfile.
+services:
+  - type: web
+    name: truck-weather-routing
+    runtime: docker
+    plan: free
+    healthCheckPath: /api/health
+    envVars:
+      - key: SECRET_KEY
+        generateValue: true
+      - key: ORS_API_KEY
+        sync: false # paste your openrouteservice key in the Render dashboard
